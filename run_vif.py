@@ -14,6 +14,7 @@ from torchvision import datasets, transforms
 import itertools
 import argparse
 import os
+import joblib
 
 # Argument parser
 parser = argparse.ArgumentParser(description="Welcome to Table2Image")
@@ -28,6 +29,8 @@ BATCH_SIZE = 64
 csv_path = args.csv
 file_name = os.path.basename(csv_path).replace('.csv', '')
 saving_path = args.save_dir + '.pt'
+scaler_path = args.save_dir + '_scaler.pkl'
+config_path = args.save_dir + '_config.pkl'
 
 # Load and preprocess the tabular data
 df = pd.read_csv(csv_path)
@@ -84,23 +87,13 @@ class ModifiedLabelDataset(Dataset):
 
 modified_mnist_dataset = ModifiedLabelDataset(mnist_dataset, label_offset=10)
 
-# # Combine labels for FashionMNIST (0~9) and MNIST (10~19)
-# selected_labels_fashion = list(range(10))
-# selected_labels_mnist = list(range(10, 20))
-
-# # Filter FashionMNIST dataset
-# fashion_indices = [i for i, (_, label) in enumerate(fashionmnist_dataset) if label in selected_labels_fashion]
-# filtered_fashion = Subset(fashionmnist_dataset, fashion_indices)
-
-# # Filter MNIST dataset and remap labels
-# mnist_indices = [i for i, (_, label) in enumerate(mnist_dataset) if label in range(10)]
-# filtered_mnist = Subset(mnist_dataset, mnist_indices)
-
-
-
 # Normalize tabular features
 scaler = StandardScaler()
 X = scaler.fit_transform(X)
+
+# Save scaler for inference
+joblib.dump(scaler, scaler_path)
+print(f"Scaler saved to {scaler_path}")
 
 # Split tabular data into train and test sets
 X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
@@ -138,7 +131,7 @@ indices_by_label = {label: [] for label in range(int(len(unique_values)))}
 
 for i, (_, label) in enumerate(combined_dataset):
     if label not in indices_by_label:
-        print(f"Unexpected label {label} at index {i}")  # 잘못된 라벨 출력
+        print(f"Unexpected label {label} at index {i}")
     indices_by_label[label].append(i)
 
 
@@ -225,73 +218,6 @@ class SimpleCNN(nn.Module):
 
 
 d_embedding = 24
-# m_cont_embeddings = PeriodicEmbeddings(n_cont_features, lite=False)
-
-# Compute bins
-# Using quantile-based bins
-# quantile_bins = compute_bins(X_train_tabular_tensor)
-
-# # Using target-aware tree-based bins
-# tree_bins = compute_bins(
-#     X_train_tabular_tensor,
-#     tree_kwargs={'min_samples_leaf': 64, 'min_impurity_decrease': 1e-4},
-#     y=y_train_tabular_tensor,
-#     regression=True,
-# )
-
-# # Define MLP-Q / MLP-T model
-# mlp_config = {
-#     'd_out': tab_latent_size,  # For example, a single regression task.
-#     'n_blocks': 2,
-#     'd_block': 256,
-#     'dropout': 0.1,
-# }
-
-# model_with_embeddings = nn.Sequential(
-#     m_cont_embeddings,
-#     nn.Flatten(),
-#     MLP(d_in=n_cont_features * d_embedding, **mlp_config)
-# )
-
-class SimpleMLP(nn.Module):
-    def __init__(self, tab_latent_size = tab_latent_size):
-        super(SimpleMLP, self).__init__()
-        self.fc1 = nn.Linear(n_cont_features, tab_latent_size)  # Input layer to hidden layer (12 neurons)
-        self.fc2 = nn.Linear(tab_latent_size, int(len(unique_values)))  # Hidden layer to output layer
-        self.relu = nn.ReLU()        # ReLU activation function
-
-    def forward(self, x):
-        tab_latent = self.relu(self.fc1(x))
-        x = self.fc2(tab_latent)
-        return tab_latent, torch.sigmoid(x)  # Sigmoid activation for binary classification
-
-model_with_embeddings = SimpleMLP(tab_latent_size)
-
-# mlp_q_model = nn.Sequential(
-#     PiecewiseLinearEncoding(quantile_bins),
-#     nn.Flatten(),
-#     MLP(d_in=sum(len(b) - 1 for b in quantile_bins), **mlp_config)
-# )
-
-# mlp_t_model = nn.Sequential(
-#     PiecewiseLinearEncoding(tree_bins),
-#     nn.Flatten(),
-#     MLP(d_in=sum(len(b) - 1 for b in tree_bins), **mlp_config)
-# )
-
-# # Define MLP-QLR / MLP-TLR model
-# mlp_qlr_model = nn.Sequential(
-#     PiecewiseLinearEmbeddings(quantile_bins, d_embedding, activation=True),
-#     nn.Flatten(),
-#     MLP(d_in=n_cont_features * d_embedding, **mlp_config)
-# )
-
-# mlp_tlr_model = nn.Sequential(
-#     PiecewiseLinearEmbeddings(tree_bins, d_embedding, activation=True),
-#     nn.Flatten(),
-#     MLP(d_in=n_cont_features * d_embedding, **mlp_config)
-# )
-
 
 class SimpleMLP(nn.Module):
     def __init__(self, tab_latent_size = tab_latent_size):
@@ -353,14 +279,17 @@ class VIFInitialization(nn.Module):
 
 
 class CVAEWithTabEmbedding(nn.Module):
-    def __init__(self, tab_latent_size=8, latent_size=8):
+    def __init__(self, tab_latent_size=8, latent_size=8, n_cont_features=8, num_classes=2):
         super(CVAEWithTabEmbedding, self).__init__()
         
-        self.mlp = model_with_embeddings
+        self.n_cont_features = n_cont_features
+        self.num_classes = num_classes
+        self.tab_latent_size = tab_latent_size
+        
+        self.mlp = SimpleMLP(tab_latent_size)
         
         self.encoder = nn.Sequential(
             nn.Linear(28*28 + tab_latent_size + n_cont_features, 128),
-#             nn.Linear(tab_latent_size, 128),
             nn.ReLU(),
             nn.Linear(128, latent_size)
         )
@@ -372,12 +301,10 @@ class CVAEWithTabEmbedding(nn.Module):
             nn.Sigmoid()
         )
         
-#         self.tab_classifier = nn.Linear(tab_latent_size, int(len(unique_values)))
-        self.final_classifier = SimpleCNN(num_classes=int(len(unique_values)))  # Custom ResNet-based classifier for images
+        self.final_classifier = SimpleCNN(num_classes=num_classes)
 
     def encode(self, x, tab_embedding, vif_embedding):
         return self.encoder(torch.cat([x, tab_embedding, vif_embedding], dim=1))
-#         return self.encoder(tab_embedding)
     
     def decode(self, z, tab_embedding, vif_embedding):
         return self.decoder(torch.cat([z, tab_embedding, vif_embedding], dim=1))
@@ -386,21 +313,18 @@ class CVAEWithTabEmbedding(nn.Module):
         vif_df = calculate_vif(tab_data.detach().cpu().numpy())
         vif_values = vif_df['VIF'].values
         input_dim = tab_data.shape[1]
-        vif_model = VIFInitialization(input_dim, vif_values).to(DEVICE)
+        vif_model = VIFInitialization(input_dim, vif_values).to(tab_data.device)
         vif_embedding = vif_model(tab_data)
         
         tab_embedding, tab_pred = self.mlp(tab_data)
         z = self.encode(x, tab_embedding, vif_embedding)
         recon_x = self.decode(z, tab_embedding, vif_embedding)
-#         tab_pred = tab_embedding
-#         tab_pred = self.tab_classifier(tab_embedding)
-        img_pred = self.final_classifier(recon_x.view(-1, 1, 28, 28))  # Reshape recon_x for CNN input
+        img_pred = self.final_classifier(recon_x.view(-1, 1, 28, 28))
         return recon_x, tab_pred, img_pred
 
 
-cvae = CVAEWithTabEmbedding(tab_latent_size).to(DEVICE)
+cvae = CVAEWithTabEmbedding(tab_latent_size, n_cont_features=n_cont_features, num_classes=num_classes).to(DEVICE)
 optimizer = optim.AdamW(cvae.parameters(), lr=0.001)
-# scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.1)  # Decay LR by a factor of 0.1 every 10 epochs
 
 
 def loss_function(recon_x, x, tab_pred, tab_labels, img_pred, img_labels):
@@ -422,8 +346,6 @@ def train(model, train_data_loader, optimizer, epoch):
         img_label = img_label.to(DEVICE)
         tab_label = tab_label.to(DEVICE).float()
         
-
-        
         optimizer.zero_grad()
         
         random_array = np.random.rand(img_data.shape[0], 28*28)
@@ -433,22 +355,10 @@ def train(model, train_data_loader, optimizer, epoch):
         tab_pred = tab_pred.squeeze(-1).float()
         img_pred = img_pred.squeeze(-1).float()
 
-#         tab_label = F.one_hot(tab_label.long(), num_classes=num_classes).float()
-#         img_label = F.one_hot(img_label.long(), num_classes=num_classes).float()
-
-        
-#         print(f"tab_pred shape: {tab_pred}, dtype: {tab_pred.dtype}")
-#         print(f"tab_label shape: {tab_label}, dtype: {tab_label.dtype}")
-#         print(f"img_pred shape: {img_pred}, dtype: {img_pred.dtype}")
-#         print(f"img_label shape: {img_label}, dtype: {img_label.dtype}")
-
         loss = loss_function(recon_x, img_data, tab_pred, tab_label, img_pred, img_label)
         loss.backward()
         train_loss += loss.item()
         optimizer.step()
-        
-#     print(f'====> Epoch: {epoch} Average loss: {train_loss / len(train_data_loader):.4f}')
-#     scheduler.step()
 
 import torch
 import numpy as np
@@ -460,7 +370,7 @@ def test(model, test_data_loader, epoch, best_accuracy, best_auc, best_epoch, be
     correct_tab_total = 0
     correct_img_total = 0
     total = 0
-    num_classes = int(len(unique_values))  # Adjust this for your actual number of classes
+    num_classes = int(len(unique_values))
     correct_tab = {i: 0 for i in range(num_classes)}
     total_tab = {i: 0 for i in range(num_classes)}
     correct_img = {i: 0 for i in range(num_classes)}
@@ -483,49 +393,39 @@ def test(model, test_data_loader, epoch, best_accuracy, best_auc, best_epoch, be
             
             recon_x, tab_pred, img_pred = model(x_rand, tab_data)
             
-            # Squeeze the last dimension if it's of size 1 (e.g., for binary classification)
             tab_pred = tab_pred.squeeze(-1).float()
             img_pred = img_pred.squeeze(-1).float()
-
-            # Convert labels to float (not long, as per your request)
-#             tab_label = F.one_hot(tab_label.long(), num_classes=num_classes).float()
-#             img_label = F.one_hot(img_label.long(), num_classes=num_classes).float()
             
             test_loss += loss_function(recon_x, img_data, tab_pred, tab_label, img_pred, img_label).item()
             
-            # Store predictions and labels for AUC calculation
             all_tab_labels.extend(tab_label.cpu().numpy())
-            all_tab_preds.extend(tab_pred.cpu().numpy())  # Probabilities for each class
+            all_tab_preds.extend(tab_pred.cpu().numpy())
             all_img_labels.extend(img_label.cpu().numpy())
-            all_img_preds.extend(img_pred.cpu().numpy())  # Probabilities for each class
+            all_img_preds.extend(img_pred.cpu().numpy())
 
-            # Handle binary or multi-class cases
-            if tab_pred.dim() == 1:  # Binary case (single output per sample)
-                tab_predicted = (tab_pred > 0.5).long()  # Use a threshold for binary classification
-            else:  # Multi-class case (probabilities for each class)
+            if tab_pred.dim() == 1:
+                tab_predicted = (tab_pred > 0.5).long()
+            else:
                 tab_predicted = torch.argmax(tab_pred, dim=1)
             
             for i in range(len(tab_label)):
-                label = torch.argmax(tab_label[i]).item()  # Convert one-hot to class index
+                label = torch.argmax(tab_label[i]).item() if tab_label[i].dim() > 0 else int(tab_label[i].item())
                 correct_tab[label] += (tab_predicted[i] == label).item()
                 total_tab[label] += 1
 
-            # Calculate accuracy for image classification
-            if img_pred.dim() == 1:  # Binary classification for images
-                img_predicted = (img_pred > 0.5).long()  # Use a threshold for binary classification
-            else:  # Multi-class case (probabilities for each class)
+            if img_pred.dim() == 1:
+                img_predicted = (img_pred > 0.5).long()
+            else:
                 img_predicted = torch.argmax(img_pred, dim=1)
             
             for i in range(len(img_label)):
-                label = torch.argmax(img_label[i]).item()  # Convert one-hot to class index
+                label = torch.argmax(img_label[i]).item() if img_label[i].dim() > 0 else int(img_label[i].item())
                 correct_img[label] += (img_predicted[i] == label).item()
                 total_img[label] += 1
                 
             tab_label_indices = tab_label
-#             tab_label_indices = torch.argmax(tab_label, dim=1)  # Convert one-hot encoded labels back to indices
             correct_tab_total += (tab_predicted == tab_label_indices).sum().item()
             img_label_indices = img_label
-#             img_label_indices = torch.argmax(img_label, dim=1)
             correct_img_total += (img_predicted == img_label_indices).sum().item()
 
             total += tab_label.size(0)
@@ -536,23 +436,59 @@ def test(model, test_data_loader, epoch, best_accuracy, best_auc, best_epoch, be
     tab_accuracy = {cls: (correct_tab[cls] / total_tab[cls]) * 100 if total_tab[cls] > 0 else 0 for cls in range(num_classes)}
     img_accuracy = {cls: (correct_img[cls] / total_img[cls]) * 100 if total_img[cls] > 0 else 0 for cls in range(num_classes)}
 
-    # Calculate AUC for tabular and image classification
-    print(len(all_tab_labels))
-    print(len(all_tab_preds))
     tab_auc = roc_auc_score(all_tab_labels, all_tab_preds, multi_class="ovr", average="macro")
     img_auc = roc_auc_score(all_img_labels, all_img_preds, multi_class="ovr", average="macro")
 
-    # Save the best model based on image classification accuracy
+    # Save the best model with complete checkpoint
     if img_accuracy_total > best_accuracy:
         best_accuracy = img_accuracy_total
         best_epoch = epoch
-        torch.save(model.state_dict(), best_model_path)
         
-    # Compare AUC after calculation
+        # Save complete checkpoint
+        checkpoint = {
+            'epoch': epoch,
+            'model_state_dict': model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'best_accuracy': best_accuracy,
+            'best_auc': img_auc,
+            'n_cont_features': n_cont_features,
+            'tab_latent_size': tab_latent_size,
+            'num_classes': num_classes,
+        }
+        torch.save(checkpoint, best_model_path)
+        print(f'Model checkpoint saved to {best_model_path}')
+        
     if img_auc > best_auc:
         best_auc = img_auc
 
     return best_accuracy, best_auc, best_epoch
+
+# Save configuration for inference
+config = {
+    'n_cont_features': n_cont_features,
+    'tab_latent_size': tab_latent_size,
+    'num_classes': num_classes,
+    'target_col_candidates': target_col_candidates,
+    'value_map': value_map,
+    'unique_values': unique_values
+}
+joblib.dump(config, config_path)
+print(f"Configuration saved to {config_path}")
+
+print("\n" + "="*60)
+print("TRAINING COMPLETE - FILES SAVED:")
+print("="*60)
+print(f"Model: {saving_path}")
+print(f"Scaler: {scaler_path}")
+print(f"Config: {config_path}")
+print("\nTo run inference:")
+print(f"python inference.py \\")
+print(f"  --model_path {saving_path} \\")
+print(f"  --csv YOUR_TEST_DATA.csv \\")
+print(f"  --scaler_path {scaler_path} \\")
+print(f"  --config_path {config_path} \\")
+print(f"  --output predictions.csv")
+print("="*60)
 
 best_accuracy = 0
 best_auc = 0
@@ -563,13 +499,6 @@ for epoch in range(1, EPOCH + 1):
     best_accuracy, best_auc, best_epoch = test(cvae, test_synchronized_loader, epoch, best_accuracy, best_auc, best_epoch, best_model_path=saving_path)
 
 print(f'Best model image classification accuracy: {best_accuracy:.4f} at epoch: {best_epoch}, Best AUC: {best_auc:.4f}')
-
-
-
-
-
-
-
-
-
-
+print(f'\nModel saved to: {saving_path}')
+print(f'Scaler saved to: {scaler_path}')
+print(f'Config saved to: {config_path}')
